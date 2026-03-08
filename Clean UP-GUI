@@ -1,0 +1,542 @@
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
+import ctypes
+from ctypes import wintypes
+import time
+import threading
+from datetime import datetime
+import subprocess
+import os
+import sys
+
+# 隐藏进程功能
+def hide_process():
+    try:
+        # 获取当前进程ID
+        current_process_id = os.getpid()
+        
+        # 方法1：尝试隐藏进程窗口
+        # 获取当前窗口句柄
+        def enum_windows_proc(hwnd, lparam):
+            pid = ctypes.c_ulong()
+            ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == current_process_id:
+                # 隐藏窗口
+                ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE = 0
+            return True
+        
+        # 枚举窗口
+        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        ctypes.windll.user32.EnumWindows(EnumWindowsProc(enum_windows_proc), 0)
+        
+        print("进程隐藏功能已启用")
+    except Exception as e:
+        print(f"隐藏进程时出错: {e}")
+
+# 获取当前目录
+current_dir = os.path.dirname(os.path.abspath(__file__))
+
+# ====== Clean UP Downgrade 相关代码 ======
+kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_ALL_ACCESS = 0x1F0FFF
+
+IDLE_PRIORITY_CLASS = 0x0040
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+
+TH32CS_SNAPPROCESS = 0x00000002
+
+class PROCESSENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(wintypes.ULONG)),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.CHAR * 260)
+    ]
+
+class SYSTEM_INFO(ctypes.Structure):
+    _fields_ = [
+        ("wProcessorArchitecture", wintypes.WORD),
+        ("wReserved", wintypes.WORD),
+        ("dwPageSize", wintypes.DWORD),
+        ("lpMinimumApplicationAddress", ctypes.c_void_p),
+        ("lpMaximumApplicationAddress", ctypes.c_void_p),
+        ("dwActiveProcessorMask", ctypes.POINTER(wintypes.DWORD)),
+        ("dwNumberOfProcessors", wintypes.DWORD),
+        ("dwProcessorType", wintypes.DWORD),
+        ("dwAllocationGranularity", wintypes.DWORD),
+        ("wProcessorLevel", wintypes.WORD),
+        ("wProcessorRevision", wintypes.WORD)
+    ]
+
+TARGET_PROCESSES = [
+    "ACE-Tray.exe",
+    "SGuard64.exe",
+    "SGuardSvc64.exe"
+]
+
+# 检查是否以管理员权限运行
+def is_admin():
+    try:
+        return ctypes.windll.shell32.IsUserAnAdmin()
+    except:
+        return False
+
+
+class IntegratedGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("GIN-SJZ 工具集（管理员运行）")
+        self.root.geometry("400x500")
+        self.root.resizable(False, False)
+        
+        # 窗口图标
+        icon_path = os.path.join(current_dir, "app.ico")
+        if os.path.exists(icon_path):
+            self.root.iconbitmap(icon_path)
+        
+        # 样式
+        style = ttk.Style()
+        style.theme_use('clam')
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        
+        # 创建Downgrade页
+        self.ace_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.ace_tab, text="ACE 进程修改")
+        
+        # 启动器页
+        self.launcher_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.launcher_tab, text="普通一分钟")
+        
+        # 创建找到我标签页
+        self.find_me_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.find_me_tab, text="找到我")
+        
+        # 初始化ACE Downgrade界面
+        self.init_ace_downgrade()
+        
+        # 初始化程序启动器界面
+        self.init_launcher()
+        
+        # 初始化找到我界面
+        self.init_find_me()
+    
+    def init_ace_downgrade(self):
+        self.ace_running = False
+        self.ace_monitor_thread = None
+        
+        main_frame = ttk.Frame(self.ace_tab, padding="10")
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        title_label = ttk.Label(main_frame, text="ACE-进程限制", font=("Arial", 16, "bold"))
+        title_label.pack(pady=(0, 10))
+        
+        info_frame = ttk.LabelFrame(main_frame, text="系统信息", padding="10")
+        info_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        self.admin_label = ttk.Label(info_frame, text="权限: 检测中...")
+        self.admin_label.pack(anchor=tk.W)
+        
+        self.cpu_label = ttk.Label(info_frame, text="CPU核心: 检测中...")
+        self.cpu_label.pack(anchor=tk.W)
+        
+        self.core_label = ttk.Label(info_frame, text="使用核心: 检测中...")
+        self.core_label.pack(anchor=tk.W)
+        
+        target_frame = ttk.LabelFrame(main_frame, text="目标进程", padding="10")
+        target_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        target_text = "\n".join(f"  • {proc}" for proc in TARGET_PROCESSES)
+        ttk.Label(target_frame, text=target_text).pack(anchor=tk.W)
+        
+        control_frame = ttk.Frame(main_frame)
+        control_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        self.start_btn = ttk.Button(control_frame, text="开始", command=self.start_ace_monitoring)
+        self.start_btn.pack(side=tk.LEFT, padx=(0, 5))
+        
+        self.stop_btn = ttk.Button(control_frame, text="停止", command=self.stop_ace_monitoring, state=tk.DISABLED)
+        self.stop_btn.pack(side=tk.LEFT)
+        
+        log_frame = ttk.LabelFrame(main_frame, text="运行日志", padding="10")
+        log_frame.pack(fill=tk.BOTH, expand=True)
+        
+        self.log_text = scrolledtext.ScrolledText(log_frame, height=12, state=tk.DISABLED, font=("Consolas", 9))
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+        
+        self.status_label = ttk.Label(main_frame, text="状态: 未运行", foreground="gray")
+        self.status_label.pack(pady=(5, 0))
+        
+        # 检查管理员权限和系统信息
+        self.check_admin()
+    
+    def init_launcher(self):
+        """初始化系统维护工具界面"""
+        main_frame = ttk.Frame(self.launcher_tab, padding="10")
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        title_label = ttk.Label(main_frame, text="运行第一步后重启电脑", font=("Arial", 14, "bold"))
+        title_label.pack(pady=(0, 20))
+        
+        # 按钮容器
+        button_frame = ttk.Frame(main_frame)
+        button_frame.pack(pady=(0, 20))
+        
+        self.button1 = ttk.Button(button_frame, text="第一步", width=15, command=lambda: self.execute_step(1))
+        self.button1.pack(pady=10)
+        
+        self.button2 = ttk.Button(button_frame, text="第二步", width=15, command=lambda: self.execute_step(2))
+        self.button2.pack(pady=10)
+        
+        self.button3 = ttk.Button(button_frame, text="第三步", width=15, command=lambda: self.execute_step(3))
+        self.button3.pack(pady=10)
+        
+        # 信息框
+        info_frame = ttk.LabelFrame(main_frame, text="执行结果", padding="10")
+        info_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # 文本框
+        self.info_text = scrolledtext.ScrolledText(info_frame, height=10, state=tk.DISABLED, font=("Consolas", 9))
+        self.info_text.pack(fill=tk.BOTH, expand=True)
+    
+    # ====== Downgrade  ======
+    def check_admin(self):
+        try:
+            is_admin = ctypes.windll.shell32.IsUserAnAdmin()
+            if is_admin:
+                self.admin_label.config(text="权限: 管理员 ✓", foreground="green")
+            else:
+                self.admin_label.config(text="权限: 普通用户 (建议以管理员运行)", foreground="orange")
+        except:
+            self.admin_label.config(text="权限: 未知", foreground="red")
+        
+        system_info = SYSTEM_INFO()
+        kernel32.GetSystemInfo(ctypes.byref(system_info))
+        cpu_count = system_info.dwNumberOfProcessors
+        last_core = cpu_count - 1
+        
+        self.cpu_label.config(text=f"CPU核心数: {cpu_count}")
+        self.core_label.config(text=f"使用核心: {last_core}")
+    
+    def log(self, message):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.log_text.config(state=tk.NORMAL)
+        self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
+        self.log_text.see(tk.END)
+        self.log_text.config(state=tk.DISABLED)
+    
+    def get_last_core(self):
+        system_info = SYSTEM_INFO()
+        kernel32.GetSystemInfo(ctypes.byref(system_info))
+        return system_info.dwNumberOfProcessors - 1
+    
+    def find_process_by_name(self, process_name):
+        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snapshot == -1:
+            return []
+        
+        process_entry = PROCESSENTRY32()
+        process_entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+        
+        found_pids = []
+        
+        if kernel32.Process32First(snapshot, ctypes.byref(process_entry)):
+            while True:
+                if process_entry.szExeFile.decode('gbk', errors='ignore') == process_name:
+                    found_pids.append(process_entry.th32ProcessID)
+                
+                if not kernel32.Process32Next(snapshot, ctypes.byref(process_entry)):
+                    break
+        
+        kernel32.CloseHandle(snapshot)
+        return found_pids
+    
+    def find_all_target_processes(self):
+        found_processes = []
+        for proc_name in TARGET_PROCESSES:
+            pids = self.find_process_by_name(proc_name)
+            for pid in pids:
+                found_processes.append({'name': proc_name, 'pid': pid})
+        return found_processes
+    
+    def set_process_priority(self, pid, priority_class):
+        try:
+            h_process = kernel32.OpenProcess(PROCESS_SET_INFORMATION, False, pid)
+            if not h_process:
+                return False
+            
+            result = kernel32.SetPriorityClass(h_process, priority_class)
+            kernel32.CloseHandle(h_process)
+            return bool(result)
+        except Exception:
+            return False
+    
+    def set_process_affinity(self, pid, core_mask):
+        try:
+            h_process = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
+            if not h_process:
+                return False
+            
+            result = kernel32.SetProcessAffinityMask(h_process, core_mask)
+            kernel32.CloseHandle(h_process)
+            return bool(result)
+        except Exception:
+            return False
+    
+    def downgrade_process(self, process_info):
+        pid = process_info['pid']
+        name = process_info['name']
+        
+        self.log(f"处理进程: {name} (PID: {pid})")
+        
+        success = True
+        
+        if self.set_process_priority(pid, IDLE_PRIORITY_CLASS):
+            self.log(f"  ✓ 优先级已设置为低")
+        elif self.set_process_priority(pid, BELOW_NORMAL_PRIORITY_CLASS):
+            self.log(f"  ✓ 优先级已设置为低于正常")
+        else:
+            self.log(f"  ✗ 优先级设置失败 (可能需要管理员权限)")
+            success = False
+        
+        last_core = self.get_last_core()
+        core_mask = 1 << last_core
+        if self.set_process_affinity(pid, core_mask):
+            self.log(f"  ✓ CPU亲和性已设置为核心 {last_core}")
+        else:
+            self.log(f"  ✗ CPU亲和性设置失败 (可能需要管理员权限)")
+            success = False
+        
+        return success
+    
+    def monitor_loop(self):
+        while self.ace_running:
+            self.log("=" * 40)
+            self.log("搜索目标进程...")
+            
+            found_processes = self.find_all_target_processes()
+            
+            if not found_processes:
+                self.log("未找到目标进程，等待中...")
+            else:
+                self.log(f"找到 {len(found_processes)} 个目标进程")
+                for proc in found_processes:
+                    self.log(f"  - {proc['name']} (PID: {proc['pid']})")
+                
+                self.log("开始降级处理...")
+                success_count = 0
+                for proc in found_processes:
+                    if self.downgrade_process(proc):
+                        success_count += 1
+                
+                self.log(f"处理完成: {success_count}/{len(found_processes)} 个进程处理成功")
+            
+            for _ in range(25):
+                if not self.ace_running:
+                    break
+                time.sleep(0.2)
+    
+    def start_ace_monitoring(self):
+        if not self.ace_running:
+            self.ace_running = True
+            self.start_btn.config(state=tk.DISABLED)
+            self.stop_btn.config(state=tk.NORMAL)
+            self.status_label.config(text="状态: 运行中", foreground="green")
+            self.log("开始监控...")
+            
+            self.ace_monitor_thread = threading.Thread(target=self.monitor_loop, daemon=True)
+            self.ace_monitor_thread.start()
+    
+    def stop_ace_monitoring(self):
+        if self.ace_running:
+            self.ace_running = False
+            self.start_btn.config(state=tk.NORMAL)
+            self.stop_btn.config(state=tk.DISABLED)
+            self.status_label.config(text="状态: 已停止", foreground="gray")
+            self.log("停止监控")
+    
+    # ====== 系统维护工具方法 ======
+    def safe_update_info(self, message):
+        self.info_text.config(state=tk.NORMAL)
+        self.info_text.insert(tk.END, message + "\n")
+        self.info_text.see(tk.END)
+        self.info_text.config(state=tk.DISABLED)
+    
+    def run_command_real_time(self, command):
+        process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        
+        # 读取标准输出
+        for line in iter(process.stdout.readline, ''):
+            if line:
+                self.root.after(0, self.safe_update_info, line.strip())
+        process.stdout.close()
+        
+        # 读取标准错误
+        for line in iter(process.stderr.readline, ''):
+            if line:
+                self.root.after(0, self.safe_update_info, f"错误: {line.strip()}")
+        process.stderr.close()
+        
+        # 等待进程结束
+        process.wait()
+        return process.returncode
+    
+    def execute_step1(self):
+        try:
+            self.root.after(0, self.safe_update_info, "开始清理ARP表...")
+            
+            # 检查是否以管理员权限运行
+            if not is_admin():
+                error_msg = "需要管理员权限来清理ARP表"
+                self.root.after(0, lambda: messagebox.showerror("错误", error_msg))
+                self.root.after(0, self.safe_update_info, error_msg)
+                return
+            
+            # 清理ARP表
+            # 尝试使用netsh命令重置ARP表
+            returncode = self.run_command_real_time('netsh interface ip delete arpcache')
+            # 显示成功信息
+            if returncode == 0:
+                self.root.after(0, self.safe_update_info, "ARP表清理成功，请重启电脑后运行第二，三步！")
+                self.root.after(0, lambda: messagebox.showinfo("成功", "ARP表清理成功"))
+            else:
+                self.root.after(0, self.safe_update_info, "ARP表清理失败")
+        except Exception as e:
+            error_msg = f"清理ARP表时出错: {e}"
+            print(error_msg)
+            self.root.after(0, self.safe_update_info, error_msg)
+    
+    def execute_step2(self):
+        try:
+            self.root.after(0, self.safe_update_info, "开始清除DNS缓存...")
+            # 清除DNS缓存并实时显示输出
+            returncode = self.run_command_real_time(["ipconfig", "/flushdns"])
+            self.root.after(0, self.safe_update_info, "等待5秒...")
+            # 等待5秒
+            time.sleep(5)
+            # 显示成功信息
+            if returncode == 0:
+                self.root.after(0, self.safe_update_info, "DNS缓存清除成功")
+                self.root.after(0, lambda: messagebox.showinfo("成功", "DNS清除成功"))
+            else:
+                self.root.after(0, self.safe_update_info, "DNS缓存清除失败")
+        except Exception as e:
+            error_msg = f"执行第二步时出错: {e}"
+            print(error_msg)
+            self.root.after(0, self.safe_update_info, error_msg)
+    
+    def execute_step3(self):
+        try:
+            self.root.after(0, self.safe_update_info, "开始清除事件日志...")
+            # 检查是否以管理员权限运行
+            if not is_admin():
+                error_msg = "需要管理员权限来清除事件日志"
+                self.root.after(0, lambda: messagebox.showerror("错误", error_msg))
+                self.root.after(0, self.safe_update_info, error_msg)
+                return
+            
+            # 获取所有事件日志
+            result = subprocess.run(["wevtutil.exe", "el"], shell=True, capture_output=True, text=True)
+            event_logs = result.stdout.strip().split('\n')
+            
+            # 清除每个事件日志
+            success = True
+            for log in event_logs:
+                if log:
+                    self.root.after(0, self.safe_update_info, f"清除 {log}")
+                    returncode = self.run_command_real_time(["wevtutil.exe", "cl", log])
+                    if returncode != 0:
+                        success = False
+            
+            # 显示成功信息
+            if success:
+                self.root.after(0, self.safe_update_info, "所有事件日志已清除!")
+                self.root.after(0, lambda: messagebox.showinfo("成功", "所有事件日志已清除!"))
+            else:
+                self.root.after(0, self.safe_update_info, "部分事件日志清除失败")
+        except Exception as e:
+            error_msg = f"执行第三步时出错: {e}"
+            print(error_msg)
+            self.root.after(0, self.safe_update_info, error_msg)
+    
+    def execute_step(self, step_num):
+        """执行指定步骤"""
+        # 清空信息框
+        self.info_text.config(state=tk.NORMAL)
+        self.info_text.delete(1.0, tk.END)
+        self.info_text.config(state=tk.DISABLED)
+        
+        # 在新线程中执行
+        if step_num == 1:
+            thread = threading.Thread(target=self.execute_step1)
+        elif step_num == 2:
+            thread = threading.Thread(target=self.execute_step2)
+        elif step_num == 3:
+            thread = threading.Thread(target=self.execute_step3)
+        else:
+            return
+        
+        thread.daemon = True
+        thread.start()
+    
+    def init_find_me(self):
+        """初始化找到我界面"""
+        main_frame = ttk.Frame(self.find_me_tab, padding="10")
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+          # 创建标题标签
+        title_label = ttk.Label(main_frame, text="官网： WWW.LZCD.BABY ", font=("Arial", 16, "bold"))
+        title_label.pack(pady=(0, 20))
+
+        # 创建标题标签
+        title_label = ttk.Label(main_frame, text="VX：WAineece", font=("Arial", 16, "bold"))
+        title_label.pack(pady=(0, 20))
+        
+        # 
+        title_label = ttk.Label(main_frame, text="QQ：61521185", font=("Arial", 16, "bold"))
+        title_label.pack(pady=(0, 20))
+         # 
+        title_label = ttk.Label(main_frame, text="-此软件为公益免费-", font=("Arial", 16, "bold"))
+        title_label.pack(pady=(0, 20))
+          # 
+        title_label = ttk.Label(main_frame, text="-如果为购买的请申请退款-", font=("Arial", 16, "bold"))
+        title_label.pack(pady=(0, 20))
+          # 
+        title_label = ttk.Label(main_frame, text="请优先添加Q群", font=("Arial", 16, "bold"))
+        title_label.pack(pady=(0, 20))
+      
+        # 
+        info_frame = ttk.LabelFrame(main_frame, text="V1.0", padding="10")
+        info_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        
+        info_text = "公益软件更新"
+        ttk.Label(info_frame, text=info_text, font=("Arial", 10)).pack(anchor=tk.CENTER)
+
+# ====== 主函数 ======
+def main():
+    # 隐藏进程
+    hide_process()
+    
+    root = tk.Tk()
+    app = IntegratedGUI(root)
+    
+    def on_closing():
+        app.stop_ace_monitoring()
+        root.destroy()
+    
+    root.protocol("WM_DELETE_WINDOW", on_closing)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
+
